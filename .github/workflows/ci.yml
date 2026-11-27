@@ -39,6 +39,7 @@ jobs:
           $out = pwsh -NoProfile -File ./DesktopCleaner.ps1 -Report 2>&1; $ec = $LASTEXITCODE
           if ($ec -ne 1) { throw "expected exit 1 on Linux, got $ec" }
           Write-Host "Windows-only guard OK (exit $ec)"
+          exit 0  # do not let the child's LASTEXITCODE fail this step
 
       - name: Encoding checks (BOM + CRLF)
         run: |
