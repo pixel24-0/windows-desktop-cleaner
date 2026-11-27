@@ -1,0 +1,16 @@
+{
+  "_comment": "DesktopCleaner exclusions - nothing matching these is ever moved or deleted. Wildcards allowed.",
+  "excludes": [
+    "desktop.ini",
+    "thumbs.db",
+    "*.tmp.lock",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "*.url"
+  ],
+  "settings": {
+    "downloads_older_than_days": 90,
+    "large_file_min_mb": 100,
+    "large_file_top": 20
+  }
+}

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AST parse the script (catches every syntax error)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/DesktopCleaner.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }
+            throw "$($errors.Count) parse error(s)"
+          }
+          Write-Host "DesktopCleaner.ps1 parses clean"
+
+      - name: PSScriptAnalyzer (recommended rules)
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $findings = Invoke-ScriptAnalyzer -Path DesktopCleaner.ps1 `
+            -ExcludeRule PSReviewUnusedParameter, PSAvoidUsingWriteHost
+          $findings | ForEach-Object { Write-Host "$($_.Severity) $($_.RuleName): $($_.Message) (line $($_.Line))" }
+          $hard = $findings | Where-Object Severity -eq 'Error'
+          if ($hard) { throw "$($hard.Count) analyzer error(s)" }
+
+      - name: Behaviour guard - refuses to run on non-Windows
+        shell: pwsh
+        run: |
+          $out = pwsh -NoProfile -File ./DesktopCleaner.ps1 -Report 2>&1; $ec = $LASTEXITCODE
+          if ($ec -ne 1) { throw "expected exit 1 on Linux, got $ec" }
+          Write-Host "Windows-only guard OK (exit $ec)"
+
+      - name: Encoding checks (BOM + CRLF)
+        run: |
+          python3 - <<'EOF'
+          raw = open("DesktopCleaner.ps1", "rb").read()
+          assert raw.startswith(b"\xef\xbb\xbf"), "ps1 must be UTF-8 with BOM"
+          assert b"\r\n" in raw, "ps1 must use CRLF"
+          bat = open("Run-Cleaner.bat", "rb").read()
+          assert b"\r\n" in bat, "bat must use CRLF"
+          print("encoding OK")
+          EOF
+
+  windows-integration:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dry-run full pass (must change nothing, exit 0)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./DesktopCleaner.ps1 -All -DryRun -NoPause
+          if ($LASTEXITCODE -ne 0) { throw "dry-run exit code $($LASTEXITCODE)" }
+
+      - name: Undo with no manifest (must exit 0)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./DesktopCleaner.ps1 -Undo -NoPause
+          if ($LASTEXITCODE -ne 0) { throw "undo exit code $($LASTEXITCODE)" }
+
+      - name: Launcher exists and is non-trivial
+        shell: pwsh
+        run: |
+          $bat = Get-Content Run-Cleaner.bat -Raw
+          if ($bat -notmatch 'RunAs') { throw "launcher missing elevation" }
+          Write-Host "launcher OK"
