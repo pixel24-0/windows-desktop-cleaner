@@ -24,7 +24,7 @@
   powershell -File .\DesktopCleaner.ps1 -Undo                                  # revert last organize
 
 .NOTES
-  Author  : Farbod (pixel24-0)
+  Project : Windows Desktop Cleaner
   License : MIT
 #>
 [CmdletBinding()]

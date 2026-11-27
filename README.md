@@ -23,7 +23,7 @@
               silently destructive
 ```
 
-> 🇮🇷 راهنمای فارسی: [README-fa.md](README-fa.md)
+> <img src="assets/shir-o-khorshid.svg" width="28" alt="Shir-o-Khorshid" valign="middle"> راهنمای فارسی: [README-fa.md](README-fa.md)
 
 ## Install
 
@@ -94,4 +94,4 @@ Downloads older than N days (default 90, `-OlderThan`) go to `Downloads\Archive_
 
 ## License
 
-MIT — [LICENSE](LICENSE). Author: Farbod ([@pixel24-0](https://github.com/pixel24-0)).
+MIT — [LICENSE](LICENSE). Project: **Windows Desktop Cleaner**.
