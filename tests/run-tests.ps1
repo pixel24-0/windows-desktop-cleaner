@@ -29,7 +29,7 @@ function Assert {
 }
 
 # ---------------------------------------------------------------- setup ----
-Invoke-Expression (Get-BlockText '\$script:Excludes = @\(.+\)')
+Invoke-Expression (Get-BlockText '\$script:Excludes = @\([^\)]+\)')
 Invoke-Expression (Get-BlockText '\$script:Categories = \[ordered\]@\{.*?^\}')
 Invoke-Expression (Get-FunctionText 'Write-Log')
 Invoke-Expression (Get-FunctionText 'Format-Size')
