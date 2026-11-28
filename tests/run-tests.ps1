@@ -18,7 +18,7 @@ function Get-FunctionText {
 }
 function Get-BlockText {
     param([string]$Pattern)
-    $m = [regex]::Match($src, $Pattern)
+    $m = [regex]::Match($src, '(?ms)' + $Pattern)
     if (-not $m.Success) { throw "block not found: $Pattern" }
     return $m.Value
 }
