@@ -82,8 +82,8 @@ Assert (Test-Path (Join-Path $tmp 'dst\a (1).txt'))    'collision auto-renamed'
 Assert (-not (Test-Path (Join-Path $tmp 'src\a.txt'))) 'source emptied'
 $manifest = Get-Content -Raw -Path $script:UndoFile | ConvertFrom-Json
 Assert (@($manifest.moves).Count -eq 1)                        'undo manifest has 1 entry'
-Assert (@($manifest.moves)[0].from -like '*src\a.txt')         'manifest from-path correct'
-Assert (@($manifest.moves)[0].to   -like '*dst\a (1).txt')     'manifest to-path correct'
+Assert (@($manifest.moves)[0].from -match 'src[\\/]a\.txt$')       'manifest from-path correct'
+Assert (@($manifest.moves)[0].to   -match 'dst[\\/]a \(1\)\.txt$') 'manifest to-path correct'
 
 # ------------------------------------------- junk whitelist safety guard ----
 Write-Host '== junk whitelist safety guard'
