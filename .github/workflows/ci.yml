@@ -33,6 +33,10 @@ jobs:
           $hard = $findings | Where-Object Severity -eq 'Error'
           if ($hard) { throw "$($hard.Count) analyzer error(s)" }
 
+      - name: Logic unit tests (categories, collision rename, undo manifest, junk whitelist)
+        shell: pwsh
+        run: ./tests/run-tests.ps1
+
       - name: Behaviour guard - refuses to run on non-Windows
         shell: pwsh
         run: |

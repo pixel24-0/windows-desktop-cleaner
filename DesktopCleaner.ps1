@@ -3,10 +3,14 @@
   Windows Desktop Cleaner & File Manager for Windows 10 / 11 (all versions).
 
 .DESCRIPTION
-  Three jobs, one tool, zero external dependencies:
+  Seven jobs, one tool, zero external dependencies:
     1. ORGANIZE  - classify Desktop/Downloads files into folders by type
     2. CLEAN     - safe junk cleanup (temp, caches, recycle bin, thumbnails)
-    3. MANAGE    - large-file report, duplicate finder, empty-folder sweep
+    3. DEEP      - system scope (WU cache, WER) + optional restore point
+    4. MANAGE    - large-file report, duplicate finder, empty-folder sweep
+    5. REPORTS   - disk space overview, largest folders, startup apps
+    6. PRIVACY   - clear recent files + jump lists (file-based, no registry)
+    7. TASK      - install/remove a weekly scheduled cleanup task
 
   Safety model:
     - DryRun mode shows every planned action without touching a byte
@@ -22,9 +26,14 @@
   powershell -File .\DesktopCleaner.ps1 -Organize -DryRun                      # preview moves
   powershell -File .\DesktopCleaner.ps1 -Clean -Organize                       # full pass
   powershell -File .\DesktopCleaner.ps1 -Undo                                  # revert last organize
+  powershell -File .\DesktopCleaner.ps1 -Weekly -NoPause                       # scheduled routine
+  powershell -File .\DesktopCleaner.ps1 -Privacy -Space                        # privacy + reports
+  powershell -File .\DesktopCleaner.ps1 -InstallTask                           # weekly auto-task
+  powershell -File .\DesktopCleaner.ps1 -Deep -Checkpoint                      # system clean + restore point
 
 .NOTES
   Project : Windows Desktop Cleaner
+  Version : 1.1.0
   License : MIT
 #>
 [CmdletBinding()]
@@ -40,6 +49,14 @@ param(
     [int]$OlderThan = 90,       # Downloads: files older than N days
     [int]$TopLarge = 20,        # large-file report size
     [int]$MinLargeMB = 100,     # large-file threshold (MB)
+    [switch]$Privacy,           # clear recent files + jump lists (file-based)
+    [switch]$Space,             # disk space + largest-folder report
+    [switch]$Startup,           # startup apps report
+    [switch]$Weekly,            # scheduled routine: organize + clean + privacy + report
+    [switch]$InstallTask,       # register the weekly scheduled task
+    [switch]$RemoveTask,        # unregister the scheduled task
+    [switch]$Checkpoint,        # restore point before deep clean
+    [int]$MinDupMB = 1,         # duplicate finder: ignore files under N MB
     [switch]$NoPause            # for automation - do not wait for a key
 )
 
@@ -60,6 +77,8 @@ $script:Deleted    = 0
 $script:FreedBytes = [int64]0
 $script:Skipped    = 0
 $script:Quiet      = $false
+$script:FreeBefore = [int64]0
+$script:FreeAfter  = [int64]0
 $script:UndoFile   = $null
 
 $script:AppDir  = Join-Path $env:LOCALAPPDATA 'DesktopCleaner'
@@ -116,6 +135,12 @@ $script:BrowserCaches = @(
     , @('firefox', "$env:LOCALAPPDATA\Mozilla\Firefox\Profiles\*\cache2")
 )
 
+# privacy wipe targets - FILE-BASED only (recent docs, jump lists); no registry
+$script:PrivacyTargets = @(
+    , @("$env:APPDATA\Microsoft\Windows\Recent\*",    'Recent files + jump lists', 1)
+    , @("$env:LOCALAPPDATA\Microsoft\Windows\Burn\*", 'Disc burning staging',      1)
+)
+
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -143,6 +168,37 @@ function Test-Excluded {
         if ($Name -like $pat) { return $true }
     }
     return $false
+}
+
+function Get-SystemDriveFree {
+    $d = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $env:SystemDrive) -ErrorAction SilentlyContinue
+    if ($d) { return [int64]$d.FreeSpace }
+    return [int64]0
+}
+
+function Get-FolderSizeBytes {
+    param([string]$Path)
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $sum) { return [int64]0 }
+    return [int64]$sum
+}
+
+# ------------------------------------------------------ external config ----
+# optional config.json next to the script: exclusions + default thresholds
+$script:ConfigPath = Join-Path $PSScriptRoot 'config.json'
+if (Test-Path $script:ConfigPath) {
+    try {
+        $cfg = Get-Content -Path $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ($cfg.excludes) { $script:Excludes = @($cfg.excludes) }
+        if (-not $PSBoundParameters.ContainsKey('OlderThan') -and $cfg.settings.downloads_older_than_days) { $OlderThan  = [int]$cfg.settings.downloads_older_than_days }
+        if (-not $PSBoundParameters.ContainsKey('MinLargeMB') -and $cfg.settings.large_file_min_mb) { $MinLargeMB = [int]$cfg.settings.large_file_min_mb }
+        if (-not $PSBoundParameters.ContainsKey('TopLarge')   -and $cfg.settings.large_file_top)    { $TopLarge   = [int]$cfg.settings.large_file_top }
+        if (-not $PSBoundParameters.ContainsKey('MinDupMB')   -and $cfg.settings.duplicate_min_mb)  { $MinDupMB   = [int]$cfg.settings.duplicate_min_mb }
+    } catch {
+        Write-Log 'config.json unreadable - built-in defaults in use' 'WARN ' DarkYellow
+    }
 }
 
 # ------------------------------------------------- safe file operations ----
@@ -316,6 +372,28 @@ function Clear-BrowserCaches {
     }
 }
 
+# ------------------------------------------------------------- privacy ----
+function Clear-PrivacyItems {
+    Write-Host ""
+    Write-Host "  Privacy wipe (recent files + jump lists - file based, no registry)" -ForegroundColor White
+    foreach ($t in $script:PrivacyTargets) {
+        $items = Get-ChildItem -Path $t[0] -Force -ErrorAction SilentlyContinue
+        foreach ($i in $items) { Remove-PathSafe -Path $i.FullName -Label $t[1] }
+        if (-not $items) { Write-Log ("{0}: already clean" -f $t[1]) 'OK  ' Green }
+    }
+}
+
+function New-RestorePointSafe {
+    if ($script:DryRun) { Write-Log 'DRY-RUN would create a system restore point' 'DRY ' Cyan; return }
+    try {
+        Checkpoint-Computer -Description 'DesktopCleaner deep clean' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        Write-Log 'system restore point created' 'OK  ' Green
+    } catch {
+        Write-Log ("restore point skipped: {0}" -f $_.Exception.Message) 'SKIP' DarkYellow
+        Write-Host '  (System Restore disabled, one point per 24 h, or PS7 - all harmless)' -ForegroundColor DarkYellow
+    }
+}
+
 # -------------------------------------------------------------- manage ----
 function Find-LargeFiles {
     param([int]$Top = 20, [int]$MinMB = 100)
@@ -339,15 +417,17 @@ function Find-LargeFiles {
 }
 
 function Find-DuplicateFiles {
+    param([int]$MinMB = 1)
     Write-Host ""
-    Write-Host "  Duplicate finder (Desktop + Downloads, size-grouped then hashed)" -ForegroundColor White
+    Write-Host ("  Duplicate finder (Desktop + Downloads, files >= {0} MB, size-grouped then hashed)" -f $MinMB) -ForegroundColor White
     $files = @()
     foreach ($r in @("$env:USERPROFILE\Desktop", "$env:USERPROFILE\Downloads")) {
         if (Test-Path $r) {
             $files += Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction SilentlyContinue
         }
     }
-    $groups = $files | Group-Object Length | Where-Object { $_.Count -gt 1 -and $_.Name -gt 0 }
+    $minBytes = $MinMB * 1MB
+    $groups = $files | Group-Object Length | Where-Object { $_.Count -gt 1 -and [int64]$_.Name -ge $minBytes }
     $dupCount = 0; $dupBytes = [int64]0
     foreach ($g in $groups) {
         $hashes = @{}
@@ -377,6 +457,89 @@ function Remove-EmptyFolders {
                     Remove-PathSafe -Path $_.FullName -Label 'empty folder'
                 }
             }
+    }
+}
+
+# ------------------------------------------------------------ reports ----
+function Show-SpaceReport {
+    Write-Host ""
+    Write-Host "  Disk space overview" -ForegroundColor White
+    $disks = Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue
+    foreach ($d in $disks) {
+        $total = [int64]$d.Size; $free = [int64]$d.FreeSpace
+        if ($total -le 0) { continue }
+        $usedPct = [math]::Round((($total - $free) / $total) * 100, 1)
+        Write-Host ("    {0}  {1} used / {2}  ({3}% full, {4} free)" -f $d.DeviceID, (Format-Size ($total - $free)), (Format-Size $total), $usedPct, (Format-Size $free)) -ForegroundColor Gray
+    }
+    Write-Host ""
+    Write-Host "  Largest folders in your profile (report only)" -ForegroundColor White
+    $rows = @()
+    foreach ($base in @($env:USERPROFILE, $env:LOCALAPPDATA)) {
+        if (-not (Test-Path $base)) { continue }
+        $dirs = Get-ChildItem -LiteralPath $base -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+        foreach ($dir in $dirs) {
+            $rows += [pscustomobject]@{ Folder = $dir.FullName.Replace($env:USERPROFILE, '~'); Bytes = Get-FolderSizeBytes -Path $dir.FullName }
+        }
+    }
+    $rows | Sort-Object Bytes -Descending | Select-Object -First 12 | ForEach-Object {
+        Write-Host ("    {0,10}  {1}" -f (Format-Size $_.Bytes), $_.Folder) -ForegroundColor Gray
+        Add-Content -Path $script:LogFile -Value ("SPACE {0} {1}" -f $_.Bytes, $_.Folder) -Encoding UTF8
+    }
+    Write-Host '    (report only - nothing deleted; check the big ones yourself)' -ForegroundColor DarkGreen
+}
+
+function Find-StartupItems {
+    Write-Host ""
+    Write-Host "  Startup apps (report only - disable via Task Manager > Startup)" -ForegroundColor White
+    $count = 0
+    foreach ($k in @(
+        , @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'current user')
+        , @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'all users')
+    )) {
+        $props = Get-ItemProperty -Path $k[0] -ErrorAction SilentlyContinue
+        if ($null -eq $props) { continue }
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -like 'PS*') { continue }
+            $count++
+            Write-Host ("    [{0}] {1} = {2}" -f $k[1], $p.Name, $p.Value) -ForegroundColor Gray
+            Add-Content -Path $script:LogFile -Value ("STARTUP {0} = {1}" -f $p.Name, $p.Value) -Encoding UTF8
+        }
+    }
+    foreach ($sf in @(
+        (Join-Path $env:APPDATA     'Microsoft\Windows\Start Menu\Programs\Startup'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp')
+    )) {
+        foreach ($i in (Get-ChildItem -LiteralPath $sf -File -Force -ErrorAction SilentlyContinue)) {
+            $count++
+            Write-Host ("    [startup folder] {0}" -f $i.Name) -ForegroundColor Gray
+        }
+    }
+    if ($count -eq 0) { Write-Host '    (no auto-start entries found)' -ForegroundColor DarkGreen }
+    else { Write-Host ("    {0} auto-start entry(ies) found" -f $count) -ForegroundColor DarkGreen }
+}
+
+function Register-CleanupTask {
+    param([switch]$Remove)
+    $taskName = 'WindowsDesktopCleaner Weekly'
+    if ($Remove) {
+        if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Log ("weekly task '{0}' removed" -f $taskName) 'OK  ' Green
+        } else {
+            Write-Host ("  no scheduled task '{0}' found" -f $taskName) -ForegroundColor Yellow
+        }
+        return
+    }
+    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"{0}`" -Weekly -NoPause" -f $PSCommandPath)
+    $trigger  = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At 12:00
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    try {
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'Weekly desktop organize + safe junk cleanup (Windows Desktop Cleaner)' -Force -ErrorAction Stop | Out-Null
+        Write-Log ("weekly task installed: Monday 12:00 -> {0} -Weekly" -f $PSCommandPath) 'OK  ' Green
+        Write-Host '  runs as your user, no admin needed (user-scope only). Change the time in taskschd.msc.' -ForegroundColor Gray
+    } catch {
+        Write-Log ("task install failed: {0}" -f $_.Exception.Message) 'SKIP' DarkYellow
+        Write-Host '  install from an elevated window if policy blocks user tasks' -ForegroundColor DarkYellow
     }
 }
 
@@ -419,6 +582,12 @@ function Show-Summary {
     Write-Host ("   files organized : {0}  ({1}){2}" -f $script:Moved, (Format-Size $script:MovedBytes), $freed) -ForegroundColor Green
     Write-Host ("   items deleted   : {0}  ({1})" -f $script:Deleted, (Format-Size $script:FreedBytes)) -ForegroundColor Green
     Write-Host ("   skipped (locked): {0}" -f $script:Skipped) -ForegroundColor DarkYellow
+    if ($script:FreeBefore -gt 0) {
+        $script:FreeAfter = Get-SystemDriveFree
+        $delta = $script:FreeAfter - $script:FreeBefore
+        $gain = if ($delta -gt 0) { "  (+{0} reclaimed)" -f (Format-Size $delta) } else { '' }
+        Write-Host ("   disk {0} free    : {1} -> {2}{3}" -f $env:SystemDrive, (Format-Size $script:FreeBefore), (Format-Size $script:FreeAfter), $gain) -ForegroundColor Green
+    }
     Write-Host ("   log file        : {0}" -f $script:LogFile) -ForegroundColor Gray
     if ($script:UndoFile -and (Test-Path $script:UndoFile)) {
         Write-Host ("   undo manifest   : {0}" -f $script:UndoFile) -ForegroundColor Gray
@@ -436,36 +605,47 @@ function Invoke-Task {
             Invoke-DownloadsOrganize -Days $OlderThan
         }
         'clean' {
+            $script:FreeBefore = Get-SystemDriveFree
             Clear-Junk -Scope 'user'
             Clear-BrowserCaches
         }
         'deep' {
             if (-not $IsAdmin) {
                 Write-Host '  deep clean needs Administrator rights - relaunch elevated.' -ForegroundColor Red
-            } else { Clear-Junk -Scope 'system' }
+            } else {
+                if ($script:FreeBefore -eq 0) { $script:FreeBefore = Get-SystemDriveFree }
+                if ($Checkpoint) { New-RestorePointSafe }
+                Clear-Junk -Scope 'system'
+            }
         }
         'manage' {
             Find-LargeFiles -Top $TopLarge -MinMB $MinLargeMB
-            Find-DuplicateFiles
+            Find-DuplicateFiles -MinMB $MinDupMB
             Remove-EmptyFolders
         }
+        'privacy' { Clear-PrivacyItems }
+        'space'   { Show-SpaceReport }
+        'startup' { Find-StartupItems }
     }
 }
 
 function Show-Menu {
     Write-Host ''
-    Write-Host '  ============= Windows Desktop Cleaner =============' -ForegroundColor Cyan
+    Write-Host '  ============= Windows Desktop Cleaner v1.1 ==========' -ForegroundColor Cyan
     Write-Host ("   mode: {0}   admin: {1}   PS: {2}" -f `
         ($(if ($script:DryRun) { 'DRY-RUN (no changes)' } else { 'LIVE' })), `
         $(if ($IsAdmin) { 'yes' } else { 'no' }), $PSVersionTable.PSVersion.ToString()) -ForegroundColor Gray
-    Write-Host '  ====================================================' -ForegroundColor Cyan
+    Write-Host '  ======================================================' -ForegroundColor Cyan
     Write-Host '   1) Organize Desktop + Downloads'
     Write-Host '   2) Clean junk (user scope + browsers)'
     Write-Host '   3) Deep clean (system scope, needs admin)'
     Write-Host '   4) File manager (large files / duplicates / empty folders)'
-    Write-Host '   5) Run EVERYTHING (1+2+4)'
-    Write-Host '   6) Undo last organize'
-    Write-Host '   7) Toggle DRY-RUN mode'
+    Write-Host '   5) Space report (disk usage + largest folders + startup apps)'
+    Write-Host '   6) Privacy wipe (recent files + jump lists)'
+    Write-Host '   7) Weekly auto-task: install / remove'
+    Write-Host '   8) Run EVERYTHING (1+2+4)'
+    Write-Host '   9) Undo last organize'
+    Write-Host '  10) Toggle DRY-RUN mode'
     Write-Host '   0) Exit'
     Write-Host ''
 }
@@ -481,27 +661,40 @@ if ($Report) {
 
 if ($Undo) { Invoke-Undo; if (-not $NoPause) { Read-Host 'Enter to close' | Out-Null }; exit 0 }
 
+if ($InstallTask -or $RemoveTask) {
+    Register-CleanupTask -Remove:$RemoveTask
+    if (-not $NoPause) { Read-Host 'Enter to close' | Out-Null }
+    exit 0
+}
+
 $plan = @()
-if ($All)     { $plan = @('organize', 'clean', 'manage') }
-elseif ($Organize -or $Clean -or $Deep -or $Manage) {
+if     ($Weekly) { $plan = @('organize', 'clean', 'privacy', 'space') }
+elseif ($All)    { $plan = @('organize', 'clean', 'manage') }
+elseif ($Organize -or $Clean -or $Deep -or $Manage -or $Privacy -or $Space -or $Startup) {
     if ($Organize) { $plan += 'organize' }
     if ($Clean)    { $plan += 'clean' }
     if ($Deep)     { $plan += 'deep' }
     if ($Manage)   { $plan += 'manage' }
+    if ($Privacy)  { $plan += 'privacy' }
+    if ($Space)    { $plan += 'space' }
+    if ($Startup)  { $plan += 'startup' }
 } else {
     # interactive menu loop
     while ($true) {
         Show-Menu
         $c = Read-Host '  choose'
         switch ($c) {
-            '1' { Invoke-Task 'organize' }
-            '2' { Invoke-Task 'clean' }
-            '3' { Invoke-Task 'deep' }
-            '4' { Invoke-Task 'manage' }
-            '5' { Invoke-Task 'organize'; Invoke-Task 'clean'; Invoke-Task 'manage' }
-            '6' { Invoke-Undo }
-            '7' { $script:DryRun = -not $script:DryRun }
-            '0' { Show-Summary; exit 0 }
+            '1'  { Invoke-Task 'organize' }
+            '2'  { Invoke-Task 'clean' }
+            '3'  { Invoke-Task 'deep' }
+            '4'  { Invoke-Task 'manage' }
+            '5'  { Invoke-Task 'space'; Invoke-Task 'startup' }
+            '6'  { Invoke-Task 'privacy' }
+            '7'  { $a = Read-Host '  (i)nstall weekly task or (r)emove'; if ($a -eq 'i') { Register-CleanupTask } elseif ($a -eq 'r') { Register-CleanupTask -Remove } }
+            '8'  { Invoke-Task 'organize'; Invoke-Task 'clean'; Invoke-Task 'manage' }
+            '9'  { Invoke-Undo }
+            '10' { $script:DryRun = -not $script:DryRun }
+            '0'  { Show-Summary; exit 0 }
         }
         Show-Summary
     }
