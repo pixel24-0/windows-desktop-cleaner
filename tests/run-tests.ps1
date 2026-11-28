@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tests/ -> repo
+$repo = Split-Path -Parent $PSScriptRoot   # tests/ -> repo root
 $src  = Get-Content -Raw -Encoding UTF8 (Join-Path $repo 'DesktopCleaner.ps1')
 $script:pass = 0
 $script:fail = 0
